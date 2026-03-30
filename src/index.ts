@@ -7,6 +7,11 @@ const plugin: Plugin = async ({ client, $ }) => {
   // the sidebar or send spurious "Done" notifications.
   const pendingPermissions = new Set<string>()
   const pendingQuestions = new Set<string>()
+  // Per-session debounce timers for the idle → Done path. OpenCode v1.3.x
+  // (Effect-based session architecture) emits session.status:idle during
+  // brief inter-tool-call pauses, not only on true session completion. We
+  // wait a short window before firing Done; if busy arrives first, cancel.
+  const pendingDoneTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   function isWaitingForInput(): boolean {
     return pendingPermissions.size > 0 || pendingQuestions.size > 0
@@ -51,6 +56,12 @@ const plugin: Plugin = async ({ client, $ }) => {
         const { sessionID, status } = e.properties
 
         if (status.type === "busy") {
+          // Cancel any pending Done timer — the session is still active.
+          const t = pendingDoneTimers.get(sessionID)
+          if (t !== undefined) {
+            clearTimeout(t)
+            pendingDoneTimers.delete(sessionID)
+          }
           // Only set "working" if we're not already waiting for user input;
           // the more-specific waiting/question status should take priority.
           if (!isWaitingForInput()) {
@@ -65,27 +76,48 @@ const plugin: Plugin = async ({ client, $ }) => {
         if (status.type === "idle") {
           // If we're waiting for user input (permission prompt or question),
           // the session goes idle because the model is not generating — but
-          // we are NOT done. Keep the current sidebar status and skip the
-          // "Done" notification.
+          // we are NOT done. Cancel any pending timer and keep the current
+          // sidebar status.
           if (isWaitingForInput()) {
+            const t = pendingDoneTimers.get(sessionID)
+            if (t !== undefined) {
+              clearTimeout(t)
+              pendingDoneTimers.delete(sessionID)
+            }
             return
           }
 
-          const session = await fetchSession(sessionID)
-          const title = session?.title ?? sessionID
+          // Debounce: OpenCode v1.3.x (Effect-based session architecture)
+          // emits idle between tool calls within an active session. Wait
+          // 800 ms before declaring done; if busy arrives in that window
+          // the timer is cancelled above and no notification fires.
+          const existing = pendingDoneTimers.get(sessionID)
+          if (existing !== undefined) clearTimeout(existing)
 
-          if (!session?.parentID) {
-            // Primary session
-            await notify($, { title: `Done: ${title}` })
-            await log($, `Done: ${title}`, { level: "success", source: "opencode" })
-            await clearStatus($, "opencode")
-          } else {
-            // Subagent session — log only, no notify/clearStatus to avoid spam
-            await log($, `Subagent finished: ${title}`, {
-              level: "info",
-              source: "opencode",
-            })
-          }
+          pendingDoneTimers.set(
+            sessionID,
+            setTimeout(async () => {
+              pendingDoneTimers.delete(sessionID)
+              // Re-check: a permission/question may have arrived while we waited.
+              if (isWaitingForInput()) return
+
+              const session = await fetchSession(sessionID)
+              const title = session?.title ?? sessionID
+
+              if (!session?.parentID) {
+                // Primary session
+                await notify($, { title: `Done: ${title}` })
+                await log($, `Done: ${title}`, { level: "success", source: "opencode" })
+                await clearStatus($, "opencode")
+              } else {
+                // Subagent session — log only, no notify/clearStatus to avoid spam
+                await log($, `Subagent finished: ${title}`, {
+                  level: "info",
+                  source: "opencode",
+                })
+              }
+            }, 800),
+          )
           return
         }
       }
@@ -95,6 +127,8 @@ const plugin: Plugin = async ({ client, $ }) => {
         // Clear any pending state — the session errored out
         pendingPermissions.clear()
         pendingQuestions.clear()
+        for (const [, t] of pendingDoneTimers) clearTimeout(t)
+        pendingDoneTimers.clear()
 
         const sessionID = e.properties.sessionID
         const title = sessionID
